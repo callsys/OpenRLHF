@@ -192,6 +192,7 @@ OpenRLHF 实现了 **PPO、REINFORCE++、REINFORCE++-baseline、GRPO、RLOO**，
 | **Dr. GRPO** | `dr_grpo` | 简化的 GRPO | 移除局部 `/std` 归一化 |
 | **FlashREINFORCE** | `flash_reinforce` | 无 critic 的单 rollout RL：batch 均值基线 + 基于 vLLM logprob 的 binary-KL 信任域 | 每个 prompt 只采 1 条的异步 agentic RL（[脚本](examples/scripts/train_flash_reinforce_ray_agent_async.sh)） |
 | **REINFORCE-K** | `dr_grpo` + `--algo.kl.ref rollout` | 基于 vLLM logprob 的不裁剪 token 级 IS + 指向 rollout 策略的 reverse-KL 惩罚；无需参考模型 | vLLM 与 trainer 的 token 概率不一致的异步 RL（[脚本](examples/scripts/train_reinforce_k_ray_agent_async.sh)） |
+| **NPO** | `dr_grpo` + `--actor.policy_loss_type npo` | 带移动 Nesterov 锚点（CPU FP32 慢平均 + 单模型权重切换）与 top-k 分区统计的无比率镜像下降损失；无需参考模型（[论文](https://arxiv.org/abs/2612.41057)） | 高奖励、低遗忘的异步/失配 off-policy RL（[脚本](examples/scripts/train_npo_ray_agent_async.sh)） |
 
 </details>
 

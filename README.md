@@ -194,6 +194,7 @@ OpenRLHF implements **PPO, REINFORCE++, REINFORCE++-baseline, GRPO, RLOO** with 
 | **Dr. GRPO** | `dr_grpo` | Simplified GRPO | Removes local `/std` norm |
 | **FlashREINFORCE** | `flash_reinforce` | Critic-free single-rollout RL: batch-mean baseline, binary-KL trust region on the vLLM logprobs | Async agentic RL with one rollout per prompt ([script](examples/scripts/train_flash_reinforce_ray_agent_async.sh)) |
 | **REINFORCE-K** | `dr_grpo` + `--algo.kl.ref rollout` | Unclipped token-level IS on the vLLM logprobs plus a reverse-KL penalty to the rollout policy; no reference model | Async RL where vLLM and the trainer disagree on token probabilities ([script](examples/scripts/train_reinforce_k_ray_agent_async.sh)) |
+| **NPO** | `dr_grpo` + `--actor.policy_loss_type npo` | Ratio-free mirror-descent loss with a moving Nesterov anchor (CPU FP32 slow average + single-model weight swap) and top-k partition statistics; no reference model ([paper](https://arxiv.org/abs/2612.41057)) | High-reward, low-forgetting async / mismatched off-policy RL ([script](examples/scripts/train_npo_ray_agent_async.sh)) |
 
 </details>
 

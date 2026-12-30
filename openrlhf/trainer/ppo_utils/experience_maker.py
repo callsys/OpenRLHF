@@ -160,11 +160,16 @@ class RemoteExperienceMaker:
         else:
             r_refs = None
 
-        # Actor model (receives mm_train_inputs_list for VLM)
+        # Actor model (receives mm_train_inputs_list for VLM, and top-k sampler heads for NPO anchor forward)
+        # Freezing the NPO anchor once per rollout batch matches the NPO paper (arXiv:2612.41057).
+        actor_forward_kwargs = dict(vlm_forward_kwargs)
+        if args.actor.policy_loss_type == "npo":
+            actor_forward_kwargs["rollout_top_ids"] = [s.rollout_top_ids for s in samples_list]
+            actor_forward_kwargs["rollout_top_log_probs"] = [s.rollout_top_log_probs for s in samples_list]
         action_log_probs_ref = self._dispatch_forward(
             self.actor_model_group,
             args.train.colocate_all or args.train.colocate_actor_ref,
-            **vlm_forward_kwargs,
+            **actor_forward_kwargs,
         )
 
         # Critic model
@@ -209,9 +214,16 @@ class RemoteExperienceMaker:
 
         # ── Compute KL and attach results to experiences ──
 
-        for i, (samples, action_log_probs, base_action_log_probs, value) in enumerate(
+        for i, (samples, actor_out, base_action_log_probs, value) in enumerate(
             zip(samples_list, action_log_probs_list, base_action_log_probs_list, value_list)
         ):
+            if isinstance(actor_out, dict):
+                action_log_probs = actor_out["log_probs"]
+                samples.npo_ref_kl = actor_out["npo_ref_kl"]
+                samples.npo_ref_head_log_probs = actor_out["npo_ref_head_log_probs"]
+                samples.npo_ref_tail_log_prob = actor_out["npo_ref_tail_log_prob"]
+            else:
+                action_log_probs = actor_out
             if (self.initial_model_group is not None) and (not args.algo.kl.use_loss):
                 kl = compute_approx_kl(
                     action_log_probs,

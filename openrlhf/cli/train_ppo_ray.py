@@ -65,6 +65,16 @@ def train(args):
                 f"and {args.vllm.num_engines * args.vllm.tensor_parallel_size}"
             )
 
+        top_logprobs = (
+            getattr(args.rollout, "topk_logprobs", 0)
+            if args.actor.policy_loss_type == "npo"
+            else getattr(args.algo.advantage, "score_centering_top_k", 0)
+        )
+        need_vllm_logprobs = (
+            args.algo.advantage.is_correction_level != "off"
+            or args.algo.kl.ref == "rollout"
+            or top_logprobs > 0
+        )
         vllm_engines = create_vllm_engines(
             args.vllm.num_engines,
             args.vllm.tensor_parallel_size,
@@ -77,14 +87,8 @@ def train(args):
             pg if args.train.colocate_all and not args.train.async_enable else None,
             args.vllm.gpu_memory_utilization,
             args.vllm.enable_sleep,
-            (
-                "processed_logprobs"
-                if args.algo.advantage.is_correction_level != "off"
-                or args.algo.kl.ref == "rollout"
-                or args.algo.advantage.score_centering_top_k
-                else None
-            ),
-            max_logprobs=max(args.algo.advantage.score_centering_top_k, 1),
+            "processed_logprobs" if need_vllm_logprobs else None,
+            max_logprobs=max(top_logprobs, 1),
             agent_func_path=args.train.agent_func_path,
             remote_rm_url=args.reward.remote_url,
             max_images_per_prompt=getattr(args.data, "max_images_per_prompt", 0),
@@ -172,7 +176,11 @@ def train(args):
         max_new_tokens=args.rollout.max_new_tokens,
         temperature=args.rollout.temperature,
         top_p=args.rollout.top_p,
-        top_logprobs=args.algo.advantage.score_centering_top_k,
+        top_logprobs=(
+            getattr(args.rollout, "topk_logprobs", 0)
+            if args.actor.policy_loss_type == "npo"
+            else getattr(args.algo.advantage, "score_centering_top_k", 0)
+        ),
     )
 
     # training update steps
@@ -443,6 +451,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--rollout.top_p", type=float, default=1.0)
     parser.add_argument("--rollout.temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--rollout.topk_logprobs",
+        type=int,
+        default=0,
+        help="Number of top-k sampler logprobs to capture from vLLM per response token (required > 0 for NPO, e.g., 128).",
+    )
     parser.add_argument("--train.seed", type=int, default=42)
     parser.add_argument(
         "--train.full_determinism_enable",
@@ -463,7 +477,19 @@ if __name__ == "__main__":
     parser.add_argument("--algo.kl.target", type=float, default=None)
     parser.add_argument("--algo.kl.horizon", type=int, default=10000)
     parser.add_argument("--algo.kl.init_coef", type=float, default=0.01, help="KL penalty in PPO")
-    parser.add_argument("--actor.policy_loss_type", type=str, default="ppo", choices=["ppo", "gspo"])
+    parser.add_argument("--actor.policy_loss_type", type=str, default="ppo", choices=["ppo", "gspo", "npo"])
+    parser.add_argument(
+        "--actor.npo_beta",
+        type=float,
+        default=0.99,
+        help="NPO slow-average decay beta in m <- beta * m + (1 - beta) * theta (used when --actor.policy_loss_type npo).",
+    )
+    parser.add_argument(
+        "--actor.npo_alpha",
+        type=float,
+        default=0.9,
+        help="NPO lookahead coefficient alpha in phi <- alpha * theta + (1 - alpha) * m (used when --actor.policy_loss_type npo).",
+    )
     parser.add_argument(
         "--actor.loss_agg_mode",
         type=str,
@@ -825,6 +851,10 @@ if __name__ == "__main__":
         // args.ds.ring_attn_size
         // args.ds.tensor_parallel_size
     ), "The number of sample batches must be greater than or equal to the effective number of actor processes."
+
+    from openrlhf.trainer.ppo_utils.npo import validate_npo_config
+
+    validate_npo_config(args)
 
     if args.use_ms:
         from modelscope.utils.hf_util import patch_hub

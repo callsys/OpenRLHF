@@ -24,6 +24,7 @@ from vllm.utils.network_utils import get_open_port
 
 from openrlhf.models import Actor, PolicyLoss, aggregate_loss
 from openrlhf.models.utils import compute_approx_kl, masked_mean
+from openrlhf.trainer.ppo_utils import npo
 from openrlhf.trainer.ppo_utils.experience import Experience
 from openrlhf.utils import get_tokenizer
 from openrlhf.utils.deepspeed import DeepspeedStrategy
@@ -124,6 +125,11 @@ class ActorPPOTrainer(ABC):
             is_correction_threshold=self.args.algo.advantage.is_correction_threshold,
             score_centering=self.args.algo.advantage.score_centering_top_k > 0,
         )
+
+        # NPO moving anchor state: CPU FP32 slow average of local parameter shards, shared with PolicyModelActor.
+        self.is_npo = self.args.actor.policy_loss_type == "npo"
+        self.npo_slow: Optional[Dict[str, torch.Tensor]] = kwargs.get("npo_slow")
+        self._npo_accum_steps = 0
 
         # Mixtral 8x7b
         self.aux_loss = self.args.actor.aux_loss_coef > 1e-8
@@ -323,6 +329,9 @@ class ActorPPOTrainer(ABC):
             rollout_top_log_probs = experience.rollout_top_log_probs.permute(0, 2, 1)
 
         # actor loss
+        if self.is_npo:
+            return self._npo_training_step(experience, step, loss_batch_info, mm_inputs)
+
         action_log_probs, output = self.actor(
             sequences,
             action_mask,
@@ -452,6 +461,102 @@ class ActorPPOTrainer(ABC):
             "num_action_tokens": float(experience.action_mask.sum().item()),
         }
 
+    def _npo_training_step(
+        self, experience: Experience, step: int, loss_batch_info: Dict, mm_inputs: Dict
+    ) -> Dict[str, float]:
+        output = self.actor(
+            experience.sequences,
+            action_mask=None,
+            attention_mask=experience.attention_mask,
+            return_output=True,
+            allgather_logits=True,
+            ring_attn_group=self.strategy.ring_attn_group,
+            packed_seq_lens=None,
+            **mm_inputs,
+        )
+        policy_stats = npo.compute_npo_action_stats(
+            output["logits"],
+            experience.sequences,
+            experience.action_mask,
+            experience.rollout_top_ids.permute(0, 2, 1),
+            experience.rollout_top_log_probs.permute(0, 2, 1),
+            anchor_head_log_probs=experience.npo_ref_head_log_probs.permute(0, 2, 1),
+            anchor_tail_log_prob=experience.npo_ref_tail_log_prob,
+        )
+        actor_loss, npo_metrics = npo.compute_npo_loss(
+            policy_stats["log_probs"],
+            policy_stats["kl"],
+            policy_stats["var"],
+            anchor_log_probs=experience.action_log_probs,
+            anchor_kl=experience.npo_ref_kl,
+            advantages=experience.advantages,
+            action_mask=experience.action_mask,
+            dp_size=loss_batch_info["dp_size"],
+            batch_num_tokens=loss_batch_info["batch_num_tokens"],
+        )
+        experience.info.update(npo_metrics)
+
+        loss = actor_loss
+        if self.aux_loss:
+            aux_loss = output.aux_loss * self.args.actor.aux_loss_coef
+            if self.args.train.dynamic_batch_enable:
+                aux_loss = aux_loss * self.replay_buffer.dynamic_sample_loss_scale[step]
+            loss = loss + aux_loss
+
+        self.strategy.backward(loss, self.actor, self.actor_optim)
+        is_optimizer_step = not self.args.train.dynamic_batch_enable or bool(
+            self.replay_buffer.dynamic_optimizer_step[step]
+        )
+        if is_optimizer_step:
+            self.strategy.optimizer_step(self.actor_optim, self.actor, self.actor_scheduler, name="actor")
+
+        # Advance the NPO CPU FP32 slow average m after each finite optimizer step.
+        if self.npo_slow is not None:
+            self._npo_accum_steps += 1
+            if not is_optimizer_step:
+                stepped = False
+            else:
+                was_step_applied = getattr(self.actor.model, "was_step_applied", None)
+                if callable(was_step_applied):
+                    stepped = bool(was_step_applied())
+                elif self.args.train.dynamic_batch_enable:
+                    stepped = True
+                else:
+                    stepped = self._npo_accum_steps % max(int(self.strategy.accumulated_gradient), 1) == 0
+            if stepped:
+                grad_norm = self.strategy.get_grad_norm(self.actor)
+                if math.isfinite(grad_norm):
+                    npo.update_slow_average(self.actor, self.npo_slow, self.args.actor.npo_beta)
+
+        if self.ema_model and is_optimizer_step:
+            self.strategy.moving_average(self.actor, self.ema_model, self.ema_beta, "cuda")
+
+        metrics = {"policy_loss": actor_loss.detach(), "actor_lr": self.actor_scheduler.get_last_lr()[0]}
+        weights = {"policy_loss": "token", "actor_lr": None}
+        if is_optimizer_step:
+            metrics["actor_grad_norm"] = self.strategy.get_grad_norm(self.actor)
+            weights["actor_grad_norm"] = None
+        for k, v in experience.info.items():
+            if isinstance(v, torch.Tensor):
+                metrics[k] = v
+                weights[k] = "token" if v.dim() == 0 else "sample"
+            elif isinstance(v, list):
+                metrics[k] = torch.tensor(v, dtype=torch.float)
+                weights[k] = "sample"
+        for f in fields(Experience):
+            if f.name in {"rewards", "scores"} or not Experience.is_episode_tensor_field(f.name):
+                continue
+            value = getattr(experience, f.name)
+            if isinstance(value, torch.Tensor) and f.name not in metrics:
+                metrics[f.name] = value
+                weights[f.name] = "sample"
+        return {
+            "metrics": metrics,
+            "weights": weights,
+            "num_samples": float(experience.action_mask.shape[0]),
+            "num_action_tokens": float(experience.action_mask.sum().item()),
+        }
+
     def broadcast_to_vllm(self):
         """One weight sync, on every actor rank: rank 0 sends, the others join the gathers."""
         use_prefix_cache = getattr(self.strategy.args.vllm, "enable_prefix_caching", False)
@@ -543,10 +648,26 @@ class PolicyModelActor(BaseModelActor):
         # load checkpoint
         self.checkpoint_states = {}
         ckpt_path = os.path.join(args.ckpt.path, "_actor")
+        loaded_ckpt_dir = None
         if args.ckpt.load_enable and os.path.exists(ckpt_path):
             strategy.print(f"Loading the checkpoint: {ckpt_path}")
-            _, states = strategy.load_ckpt(self.actor.model, ckpt_path)
+            loaded_ckpt_dir, states = strategy.load_ckpt(self.actor.model, ckpt_path)
             self.checkpoint_states = states
+
+        # Initialize NPO moving anchor state (CPU FP32 slow average m).
+        self.npo_slow = None
+        if args.actor.policy_loss_type == "npo":
+            npo.validate_no_dropout(self.actor)
+            if loaded_ckpt_dir is not None:
+                ckpt_dir = os.path.dirname(loaded_ckpt_dir) if os.path.isfile(loaded_ckpt_dir) else loaded_ckpt_dir
+                self.npo_slow = npo.load_slow_average(self.actor, ckpt_dir, strategy.get_rank())
+                if self.npo_slow is None:
+                    raise FileNotFoundError(
+                        f"Missing NPO slow-average checkpoint shard in {ckpt_dir}; "
+                        "refusing to silently reinitialize the anchor from actor weights."
+                    )
+            else:
+                self.npo_slow = npo.init_slow_average(self.actor)
 
         # initial offload
         if strategy.args.ds.enable_sleep:
@@ -564,6 +685,7 @@ class PolicyModelActor(BaseModelActor):
             eps_clip=args.actor.eps_clip,
             ema_beta=args.train.ema_beta,
             vllm_engines=self.vllm_engines,
+            npo_slow=self.npo_slow,
         )
 
     def fit(self, kl_ctl: float = 0):
@@ -593,8 +715,10 @@ class PolicyModelActor(BaseModelActor):
         attention_mask: Optional[torch.Tensor] = None,
         packed_seq_lens=None,
         mm_train_inputs_list=None,
-    ) -> torch.Tensor:
-        """Generates actor values."""
+        rollout_top_ids: Optional[torch.Tensor] = None,
+        rollout_top_log_probs: Optional[torch.Tensor] = None,
+    ):
+        """Generates actor logprobs, or NPO anchor partition statistics when NPO is active."""
         device = torch.cuda.current_device()
 
         # VLM: merge pre-processed multimodal inputs from all samples in batch
@@ -603,6 +727,22 @@ class PolicyModelActor(BaseModelActor):
             mm_inputs = merge_mm_train_inputs(mm_train_inputs_list, device)
 
         self.actor.eval()
+        if self.strategy.args.actor.policy_loss_type == "npo":
+            out = npo.anchor_forward(
+                self.actor,
+                self.npo_slow,
+                self.strategy.args.actor.npo_alpha,
+                sequences,
+                action_mask,
+                attention_mask,
+                rollout_top_ids,
+                rollout_top_log_probs,
+                ring_attn_group=self.strategy.ring_attn_group,
+                mm_inputs=mm_inputs,
+            )
+            self.actor.train()
+            return out
+
         with torch.no_grad():
             action_log_probs = self.actor(
                 sequences.to(device),
@@ -633,9 +773,10 @@ class PolicyModelActor(BaseModelActor):
         args = self.strategy.args
         client_states = client_states or {}
         if not self.disable_ds_ckpt:
+            actor_ckpt_dir = os.path.join(args.ckpt.path, "_actor")
             self.strategy.save_ckpt(
                 self.actor.model,
-                os.path.join(args.ckpt.path, "_actor"),
+                actor_ckpt_dir,
                 tag,
                 args.ckpt.max_num,
                 args.ckpt.max_mem,
@@ -643,6 +784,8 @@ class PolicyModelActor(BaseModelActor):
                 metric_value=metric_value,
                 metric_key=metric_key,
             )
+            if self.npo_slow is not None:
+                npo.save_slow_average(self.npo_slow, os.path.join(actor_ckpt_dir, str(tag)), self.strategy.get_rank())
         if self.save_hf_ckpt:
             save_path = os.path.join(args.ckpt.path, f"{tag}_hf")
             self.strategy.save_model(

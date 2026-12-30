@@ -46,10 +46,14 @@ class Experience:
     action_log_probs: torch.Tensor = tensor_field("step", default=None)  # (B, A) log π_θ(a|s)  current policy
     base_action_log_probs: torch.Tensor = tensor_field("step", default=None)  # (B, A) log π_ref(a|s) reference policy
     rollout_log_probs: torch.Tensor = tensor_field("step", default=None)  # (B, A) log π_old(a|s) rollout policy
-    # Score centering: the rollout sampler's top-k candidate ids and their log-probs per step, stored
+    # Rollout sampler's top-k candidate ids and their log-probs per step (score centering / NPO), stored
     # sequence-last (B, k, A) so the right-pad / concat machinery of the (B, A) fields applies.
     rollout_top_ids: torch.Tensor = tensor_field("step", default=None)
     rollout_top_log_probs: torch.Tensor = tensor_field("step", default=None)
+    # NPO moving-anchor partition statistics (stored sequence-last for the same reason).
+    npo_ref_kl: torch.Tensor = tensor_field("step", default=None)  # (B, A) anchor KL(mu || pi_phi)
+    npo_ref_head_log_probs: torch.Tensor = tensor_field("step", default=None)  # (B, k, A) anchor head logprobs
+    npo_ref_tail_log_prob: torch.Tensor = tensor_field("step", default=None)  # (B, A) anchor tail logprob
 
     # ── Value estimation ──
     values: torch.Tensor = tensor_field("step", default=None)  # (B, A) V(s)

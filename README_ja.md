@@ -190,6 +190,7 @@ OpenRLHFは、実践ガイドとコミュニティのベストプラクティス
 | **Dr. GRPO** | `dr_grpo` | 簡略化されたGRPO | ローカル`/std`正規化の削除 |
 | **FlashREINFORCE** | `flash_reinforce` | critic なしの単一ロールアウト RL：バッチ平均ベースライン + vLLM logprob に対する binary-KL 信頼領域 | プロンプトごとに 1 ロールアウトの非同期エージェント RL（[スクリプト](examples/scripts/train_flash_reinforce_ray_agent_async.sh)） |
 | **REINFORCE-K** | `dr_grpo` + `--algo.kl.ref rollout` | vLLM logprob に対するクリップなしのトークン単位 IS + ロールアウト方策への reverse-KL ペナルティ。参照モデル不要 | vLLM と trainer のトークン確率がずれる非同期 RL（[スクリプト](examples/scripts/train_reinforce_k_ray_agent_async.sh)） |
+| **NPO** | `dr_grpo` + `--actor.policy_loss_type npo` | 移動 Nesterov アンカー（CPU FP32 遅い平均＋単一モデル重み切替）と top-k 分割統計による比率不要のミラー降下損失。参照モデル不要（[論文](https://arxiv.org/abs/2612.41057)） | 高報酬・低忘却な非同期／ミスマッチ off-policy RL（[スクリプト](examples/scripts/train_npo_ray_agent_async.sh)） |
 
 </details>
 
