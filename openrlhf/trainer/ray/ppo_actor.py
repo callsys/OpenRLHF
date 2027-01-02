@@ -726,22 +726,25 @@ class PolicyModelActor(BaseModelActor):
         if mm_train_inputs_list and getattr(self.actor, "is_vlm", False):
             mm_inputs = merge_mm_train_inputs(mm_train_inputs_list, device)
 
+        was_training = self.actor.training
         self.actor.eval()
         if self.strategy.args.actor.policy_loss_type == "npo":
-            out = npo.anchor_forward(
-                self.actor,
-                self.npo_slow,
-                self.strategy.args.actor.npo_alpha,
-                sequences,
-                action_mask,
-                attention_mask,
-                rollout_top_ids,
-                rollout_top_log_probs,
-                ring_attn_group=self.strategy.ring_attn_group,
-                mm_inputs=mm_inputs,
-            )
-            self.actor.train()
-            return out
+            try:
+                return npo.anchor_forward(
+                    self.actor,
+                    self.npo_slow,
+                    self.strategy.args.actor.npo_alpha,
+                    sequences,
+                    action_mask,
+                    attention_mask,
+                    rollout_top_ids,
+                    rollout_top_log_probs,
+                    ring_attn_group=self.strategy.ring_attn_group,
+                    mm_inputs=mm_inputs,
+                    anchor_mode=getattr(self.strategy.args.actor, "npo_anchor_mode", "param"),
+                )
+            finally:
+                self.actor.train(was_training)
 
         with torch.no_grad():
             action_log_probs = self.actor(

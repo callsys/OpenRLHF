@@ -491,6 +491,13 @@ if __name__ == "__main__":
         help="NPO lookahead coefficient alpha in phi <- alpha * theta + (1 - alpha) * m (used when --actor.policy_loss_type npo).",
     )
     parser.add_argument(
+        "--actor.npo_anchor_mode",
+        type=str,
+        default="param",
+        choices=["param", "dist"],
+        help="NPO anchor interpolation mode: 'param' (default, parameter-space phi) or 'dist' (distribution-space geometric interpolation).",
+    )
+    parser.add_argument(
         "--actor.loss_agg_mode",
         type=str,
         default="token-mean",

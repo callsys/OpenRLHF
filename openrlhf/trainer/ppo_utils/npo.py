@@ -456,6 +456,25 @@ def compute_npo_loss(
     return loss.float(), metrics
 
 
+def blend_anchor_stats(
+    policy_stats: Dict[str, torch.Tensor],
+    slow_stats: Dict[str, torch.Tensor],
+    alpha: float,
+    keys: tuple[str, ...] = ("log_probs", "kl", "head_log_probs", "tail_log_prob"),
+) -> Dict[str, torch.Tensor]:
+    """Geometric interpolation on the sampler partition ``{top-k, tail}`` in FP64."""
+    for key in keys:
+        if (key in policy_stats) != (key in slow_stats):
+            raise KeyError(f"Asymmetric NPO anchor key {key!r}: policy={key in policy_stats}, slow={key in slow_stats}.")
+    out = dict(slow_stats)
+    for key in keys:
+        if key in policy_stats:
+            p_val, s_val = policy_stats[key], slow_stats[key]
+            blended = alpha * p_val.double() + (1.0 - alpha) * s_val.double()
+            out[key] = blended.to(dtype=s_val.dtype)
+    return out
+
+
 def anchor_forward(
     actor: torch.nn.Module,
     npo_slow: Dict[str, torch.Tensor],
@@ -467,6 +486,7 @@ def anchor_forward(
     rollout_top_log_probs: Optional[torch.Tensor],
     ring_attn_group=None,
     mm_inputs: Optional[Dict[str, torch.Tensor]] = None,
+    anchor_mode: str = "param",
 ) -> Dict[str, torch.Tensor]:
     """Evaluate the NPO moving anchor on a batch and return CPU partition statistics.
 
@@ -475,8 +495,11 @@ def anchor_forward(
     """
     if rollout_top_ids is None or rollout_top_log_probs is None:
         raise RuntimeError("NPO anchor forward requires rollout_top_ids and rollout_top_log_probs.")
-    device = torch.cuda.current_device()
-    with torch.no_grad(), anchor_weights(actor, npo_slow, alpha):
+    if anchor_mode not in ("param", "dist"):
+        raise ValueError(f"anchor_mode must be 'param' or 'dist', got {anchor_mode!r}.")
+    device = next(actor.parameters()).device
+
+    def _run_stats():
         output = actor(
             sequences.to(device),
             action_mask=None,
@@ -486,13 +509,24 @@ def anchor_forward(
             ring_attn_group=ring_attn_group,
             **(mm_inputs or {}),
         )
-        stats = compute_npo_action_stats(
+        return compute_npo_action_stats(
             output["logits"],
             sequences.to(device),
             action_mask.to(device),
             rollout_top_ids.permute(0, 2, 1).to(device),
             rollout_top_log_probs.permute(0, 2, 1).to(device),
         )
+
+    with torch.no_grad():
+        if anchor_mode == "dist":
+            policy_stats = _run_stats()
+            with anchor_weights(actor, npo_slow, 0.0):
+                slow_stats = _run_stats()
+            stats = blend_anchor_stats(policy_stats, slow_stats, alpha)
+            del policy_stats, slow_stats
+        else:
+            with anchor_weights(actor, npo_slow, alpha):
+                stats = _run_stats()
     return {
         "log_probs": stats["log_probs"].float().to("cpu"),
         "npo_ref_kl": stats["kl"].float().to("cpu"),

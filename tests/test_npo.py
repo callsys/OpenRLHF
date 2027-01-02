@@ -321,3 +321,125 @@ def test_slow_average_checkpoint_roundtrip_and_validation(tmp_path):
     torch.save({k: v.to(torch.bfloat16) for k, v in slow.items()}, tmp_path / "npo_slow_rank_0.pt")
     with pytest.raises(RuntimeError, match="mismatch"):
         npo.load_slow_average(policy, str(tmp_path), rank=0)
+
+
+def test_blend_anchor_stats_matches_param_interpolation_first_order():
+    torch.manual_seed(42)
+    alpha = 0.9
+    eps = 1e-4
+    x = torch.randn(6, 8, dtype=torch.float64)
+    w_m = torch.randn(8, VOCAB, dtype=torch.float64)
+    w_theta = w_m + eps * torch.randn_like(w_m)
+    w_phi = alpha * w_theta + (1.0 - alpha) * w_m
+
+    sampler_logits = torch.randn(6, VOCAB, dtype=torch.float64)
+    ids, log_mu = _sampler_head(sampler_logits)
+    sampled = torch.randint(0, VOCAB, (6,))
+    adv = torch.randn(6, dtype=torch.float64)
+
+    a_param = npo.partition_statistics(x @ w_phi, ids, log_mu, sampled)
+    w_p1 = w_theta.clone().requires_grad_(True)
+    s_param = npo.partition_statistics(
+        x @ w_p1, ids, log_mu, sampled,
+        anchor_head_log_probs=a_param["head_log_probs"],
+        anchor_tail_log_prob=a_param["tail_log_prob"],
+    )
+    h_param = s_param["log_probs"] - a_param["log_probs"] + s_param["kl"] - a_param["kl"]
+    (grad_param,) = torch.autograd.grad((-adv * h_param + 0.5 * s_param["var"]).mean(), w_p1)
+
+    a_theta = npo.partition_statistics(x @ w_theta, ids, log_mu, sampled)
+    a_slow = npo.partition_statistics(x @ w_m, ids, log_mu, sampled)
+    a_dist = npo.blend_anchor_stats(a_theta, a_slow, alpha)
+    w_p2 = w_theta.clone().requires_grad_(True)
+    s_dist = npo.partition_statistics(
+        x @ w_p2, ids, log_mu, sampled,
+        anchor_head_log_probs=a_dist["head_log_probs"],
+        anchor_tail_log_prob=a_dist["tail_log_prob"],
+    )
+    h_dist = s_dist["log_probs"] - a_dist["log_probs"] + s_dist["kl"] - a_dist["kl"]
+    (grad_dist,) = torch.autograd.grad((-adv * h_dist + 0.5 * s_dist["var"]).mean(), w_p2)
+
+    assert torch.allclose(h_dist, h_param, rtol=1e-3, atol=1e-8)
+    assert torch.allclose(s_dist["var"], s_param["var"], rtol=1e-2, atol=1e-12)
+    assert torch.allclose(grad_dist, grad_param, rtol=1e-4, atol=1e-7)
+    with pytest.raises(KeyError):
+        npo.blend_anchor_stats({"log_probs": a_theta["log_probs"]}, a_slow, alpha)
+
+
+def test_blend_anchor_stats_avoids_bf16_underflow():
+    torch.manual_seed(7)
+    alpha = 0.9
+    x = torch.randn(16, 32, dtype=torch.bfloat16)
+    w_m = torch.randn(32, VOCAB, dtype=torch.float32)
+    w_theta = (w_m + 5e-3 * torch.randn_like(w_m)).to(torch.bfloat16)
+    w_m_bf16 = w_m.to(torch.bfloat16)
+    w_phi_bf16 = (alpha * w_theta.float() + (1.0 - alpha) * w_m_bf16.float()).to(torch.bfloat16)
+    w_phi_fp64 = alpha * w_theta.double() + (1.0 - alpha) * w_m_bf16.double()
+
+    ids, log_mu = _sampler_head(torch.randn(16, VOCAB, dtype=torch.float32))
+    sampled = torch.randint(0, VOCAB, (16,))
+
+    a_ref = npo.partition_statistics(x.double() @ w_phi_fp64, ids, log_mu, sampled)
+    s_ref = npo.partition_statistics(
+        x.double() @ w_theta.double(), ids, log_mu, sampled,
+        anchor_head_log_probs=a_ref["head_log_probs"],
+        anchor_tail_log_prob=a_ref["tail_log_prob"],
+    )
+    a_param = npo.partition_statistics(x @ w_phi_bf16, ids, log_mu, sampled)
+    s_param = npo.partition_statistics(
+        x @ w_theta, ids, log_mu, sampled,
+        anchor_head_log_probs=a_param["head_log_probs"],
+        anchor_tail_log_prob=a_param["tail_log_prob"],
+    )
+    a_dist = npo.blend_anchor_stats(
+        npo.partition_statistics(x @ w_theta, ids, log_mu, sampled),
+        npo.partition_statistics(x @ w_m_bf16, ids, log_mu, sampled),
+        alpha,
+    )
+    s_dist = npo.partition_statistics(
+        x @ w_theta, ids, log_mu, sampled,
+        anchor_head_log_probs=a_dist["head_log_probs"],
+        anchor_tail_log_prob=a_dist["tail_log_prob"],
+    )
+    err_param = (s_param["var"].mean() - s_ref["var"].mean()).abs()
+    err_dist = (s_dist["var"].mean() - s_ref["var"].mean()).abs()
+    assert err_dist < err_param * 0.25
+
+
+def test_anchor_forward_dist_mode_and_validation():
+    torch.manual_seed(11)
+    B, T, A = 2, 7, 4
+    emb = torch.nn.Embedding(VOCAB, 8)
+    head = torch.nn.Linear(8, VOCAB, bias=False)
+
+    class ToyActor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = emb
+            self.head = head
+
+        def forward(self, sequences, action_mask=None, attention_mask=None, return_output=False, **kwargs):
+            return {"logits": self.head(self.emb(sequences))}
+
+    actor = ToyActor()
+    slow = npo.init_slow_average(actor)
+    with torch.no_grad():
+        actor.head.weight.add_(0.05 * torch.randn_like(actor.head.weight))
+    sequences = torch.randint(0, VOCAB, (B, T))
+    action_mask = torch.ones(B, A, dtype=torch.bool)
+    attention_mask = torch.ones(B, T, dtype=torch.long)
+    top_ids = torch.randint(0, VOCAB, (B, K, A))
+    top_lp = torch.full((B, K, A), -math.log(VOCAB), dtype=torch.float32)
+
+    out_param = npo.anchor_forward(
+        actor, slow, 0.9, sequences, action_mask, attention_mask, top_ids, top_lp, anchor_mode="param"
+    )
+    out_dist = npo.anchor_forward(
+        actor, slow, 0.9, sequences, action_mask, attention_mask, top_ids, top_lp, anchor_mode="dist"
+    )
+    assert set(out_param.keys()) == set(out_dist.keys())
+    assert torch.allclose(out_param["log_probs"], out_dist["log_probs"], atol=1e-2)
+    with pytest.raises(ValueError, match="anchor_mode"):
+        npo.anchor_forward(
+            actor, slow, 0.9, sequences, action_mask, attention_mask, top_ids, top_lp, anchor_mode="bad"
+        )
